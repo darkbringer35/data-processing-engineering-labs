@@ -13,6 +13,7 @@ import kotlin.random.Random
 
 private const val CONTINUOUS_MODE = "continuous"
 private const val BATCH_RECORD_COUNT = 100
+private const val TOPIC_NAME_ENV = "LAB_TOPIC_NAME"
 
 fun main(args: Array<String>) {
     val continuous = when (args.toList()) {
@@ -22,6 +23,9 @@ fun main(args: Array<String>) {
     }
 
     val config = KafkaConfigLoader.load().kafka
+    val topicName = System.getenv(TOPIC_NAME_ENV)
+        ?.takeIf { it.isNotBlank() }
+        ?: config.topic.name
 
     val props = Properties().apply {
         put("bootstrap.servers", config.bootstrapServers)
@@ -34,11 +38,15 @@ fun main(args: Array<String>) {
         .registerModule(JavaTimeModule())
 
     KafkaProducer<String, String>(props).use { producer ->
+        println(
+            "timestamp=${Instant.now()} event=producer_started " +
+                "pid=${ProcessHandle.current().pid()} topic=$topicName continuous=$continuous"
+        )
         if (continuous) {
-            publishContinuously(producer, mapper, config.topic.name)
+            publishContinuously(producer, mapper, topicName)
         } else {
             repeat(BATCH_RECORD_COUNT) {
-                publishOrderEvent(producer, mapper, config.topic.name)
+                publishOrderEvent(producer, mapper, topicName)
             }
         }
     }

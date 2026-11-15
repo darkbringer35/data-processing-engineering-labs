@@ -2285,6 +2285,144 @@ Share Group 실험에서는 다음 항목을 직접 확인한다.
 
 참고: [Kafka 3.9 Broker 설정](https://kafka.apache.org/39/configuration/broker-configs/), [KafkaShareConsumer API](https://kafka.apache.org/39/javadoc/org/apache/kafka/clients/consumer/KafkaShareConsumer.html)
 
+## Experiment 11. Rebalance Latency Breakdown
+
+### 목적
+
+- 앞선 실험에서 얻은 결과를 같은 시간 기준으로 다시 비교한다.
+- 장애 감지, 파티션 재할당과 레코드 처리 재개에 걸린 시간을 나누어 기록한다.
+- 한 번에 하나의 조건만 바꿔 어떤 조건이 각 구간을 늦추는지 확인한다.
+- 같은 조건을 반복 실행해 일회성 최솟값이 아니라 분포와 편차를 확인한다.
+
+### 명령어
+
+반복 실행은 로컬 하네스가 Compose 기동, 토픽 생성, Consumer Group Monitor 실행, 장애 주입과 프로세스 정리를 담당하도록 구성했다. 각 trial은 고유한 `group.id`를 사용한다.
+
+```bash
+# 하네스 문법과 Consumer 계측 코드 확인
+bash -n .local-harness/bin/run-kafka-lab03-ex11-matrix
+./gradlew compileKotlin
+
+# 전체 조건을 각 20회 실행
+./.local-harness/bin/run-kafka-lab03-ex11-matrix 20
+
+# 특정 조건만 다시 실행
+EX11_CONDITIONS=scale-classic-cooperative-p6-1to2 \
+  ./.local-harness/bin/run-kafka-lab03-ex11-matrix 20
+
+# 완료된 trial만 집계
+./.local-harness/bin/summarize-kafka-lab03-ex11-matrix \
+  .local-harness/artifacts/kafka/lab03/ex11/20261108T074824Z
+```
+
+원본 로그와 trial별 CSV는 `.local-harness/artifacts/kafka/lab03/ex11/`에만 보관한다. 저장소에는 최종 집계인 [`results/ex11-summary.csv`](results/ex11-summary.csv)만 포함한다.
+
+### 실제 출력
+
+하네스는 Consumer 로그 외에 `AdminClient`로 그룹 상태를 100ms마다 조회한다. 상태나 멤버 수, 할당이 바뀔 때만 다음과 같이 기록한다.
+
+```text
+event=group_state_changed state=Stable memberCount=1 assignments=c1:0,1,2,3,4,5
+event=group_state_changed state=PreparingRebalance memberCount=2 assignments=c1:0,1,2,3,4,5;c2:
+event=group_state_changed state=PreparingRebalance memberCount=2 assignments=c1:0,1,2;c2:
+event=group_state_changed state=Stable memberCount=2 assignments=c1:0,1,2;c2:3,4,5
+```
+
+Classic Cooperative 조건에서는 리밸런싱 중 동기 Commit이 겹치면 다음 실패도 발생했다. 실패를 기록한 뒤 다음 `poll()`로 진행해야 기존 c1이 그룹에 남는다.
+
+```text
+event=offset_commit_failed ... exception=RebalanceInProgressException
+event=partitions_assigned partitions=order-events-ex11-p6-3, order-events-ex11-p6-4, order-events-ex11-p6-5
+```
+
+최종 집계는 유효한 16조건, 조건별 20회로 만들었다.
+
+```text
+conditions: 16
+trials: 320
+```
+
+아래 이미지는 [`results/ex11-summary.csv`](results/ex11-summary.csv)의 p50, p95와 파티션 이동량을 같은 화면에 시각화한 결과다. 진한 막대는 p50, 옅은 막대의 끝은 p95를 나타낸다.
+
+![Experiment 11 리밸런싱 지연 집계](images/ex11-rebalance-latency-summary.png)
+
+### 결과
+
+시간 단위는 모두 ms다. p50과 p95는 20개 값을 작은 순서대로 정렬한 뒤 해당 순위의 값을 사용했다.
+
+| 지표 | 증설 실험 | 장애 실험 | 느린 처리 실험 |
+|---|---|---|---|
+| 감지 | 신규 Consumer 시작 → Monitor가 목표 멤버 수 관찰 | 종료 또는 단절 시각 → Monitor의 멤버 감소 | 느린 레코드 처리 시작 → Monitor의 멤버 감소 |
+| 할당 | 신규 Consumer 시작 → 파티션이 포함된 첫 `partitions_assigned` | 멤버 감소 → 생존 Consumer의 `partitions_assigned` | 멤버 감소 → c2의 `partitions_assigned` |
+| 처리 재개 | 할당 → 신규 Consumer의 첫 레코드 처리 | 할당 → 이동한 파티션의 첫 레코드 처리 | 할당 → c2의 첫 레코드 처리 |
+| 전체 | 신규 Consumer 시작 → 첫 레코드 처리 | 종료 또는 단절 → 이동한 파티션의 첫 레코드 처리 | 느린 처리 시작 → c2의 첫 레코드 처리 |
+
+#### 파티션 할당 전략과 프로토콜
+
+6개 파티션에서 Consumer를 1개에서 2개로 늘렸다.
+
+| 조건 | 전체 p50 / p95 / 최댓값 | 이동 | revoke 콜백에 나온 파티션 | 기존 Consumer에 유지 | 비안정 상태 전이 p50 |
+|---|---:|---:|---:|---:|---:|
+| Classic + Range | 1,463 / 2,404 / 2,550 | 3 | 6 | 0 | 1 |
+| Classic + RoundRobin | 1,371 / 1,842 / 2,007 | 3 | 6 | 0 | 1 |
+| Classic + Sticky | 1,256 / 1,908 / 2,045 | 3 | 6 | 0 | 1 |
+| Classic + CooperativeSticky | 3,378 / 4,274 / 4,290 | 3 | 3 | 3 | 2 |
+| Consumer + Range | 4,112 / 4,128 / 4,129 | 3 | 3 | 3 | 2 |
+
+최종적으로 옮겨 간 파티션은 모두 3개였다. 하지만 기존 컨슈머가 반납한 범위는 달랐다. Classic의 eager 전략 세 가지는 6개를 전부 반납했고, CooperativeSticky와 Consumer Protocol은 다른 컨슈머로 옮길 3개만 반납했다. 협력적 재할당은 두 단계로 진행돼 완료 시간은 오히려 더 길었다.
+
+#### Consumer와 파티션 수
+
+| 조건 | 전체 p50 / p95 / 최댓값 | 이동 | 유지 |
+|---|---:|---:|---:|
+| 3 partitions, 1→2 | 3,298 / 3,439 / 3,446 | 1 | 2 |
+| 6 partitions, 1→2 | 3,378 / 4,274 / 4,290 | 3 | 3 |
+| 12 partitions, 1→2 | 3,347 / 3,444 / 3,487 | 6 | 6 |
+| 6 partitions, 2→3 | 3,068 / 3,343 / 3,710 | 2 | 4 |
+
+파티션이 3개에서 12개로 늘어나는 동안 이동량도 함께 늘었지만 완료 시간은 약 3.1~3.4초였다. 적어도 이번 측정 범위에서는 파티션 수보다 Cooperative Rebalance의 두 단계 통신이 시간에 더 큰 영향을 줬다.
+
+#### 콜백과 Coordinator 네트워크 지연
+
+| 조건 | 감지 p50 / p95 | revoke callback p50 | 할당 p50 / p95 | 처리 재개 p50 / p95 | 전체 p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| 기준 조건 | 409 / 620 | 0.3 | 3,315 / 4,223 | 54 / 95 | 3,378 / 4,274 |
+| revoke 콜백 1초 | 383 / 471 | 1,003 | 3,259 / 3,427 | 52 / 61 | 3,305 / 3,478 |
+| Coordinator 경로 500ms | 2,380 / 2,519 | 0.3 | 5,231 / 5,343 | 1,582 / 1,591 | 6,817 / 6,911 |
+
+revoke 콜백은 실제로 1초 늦어졌지만 전체 완료 시간은 늘지 않았다. 콜백이 다른 대기 구간과 겹쳐 끝났기 때문이다. 반면 Coordinator 경로에 넣은 500ms 지연은 요청을 주고받을 때마다 반복돼 전체 p50을 약 3.4초 늘렸다.
+
+#### 종료 방식과 Session Timeout
+
+| 조건 | 감지 p50 / p95 | 할당 p50 / p95 | 처리 재개 p50 / p95 | 전체 p50 / p95 / 최댓값 |
+|---|---:|---:|---:|---:|
+| 정상 종료, session 6초 | 315 / 508 | 373 / 1,092 | 171 / 409 | 853 / 1,955 / 2,013 |
+| SIGKILL, session 6초 | 5,973 / 6,100 | 769 / 1,003 | 123 / 439 | 6,952 / 7,343 / 7,421 |
+| 네트워크 단절, session 6초 | 5,931 / 6,108 | 877 / 1,236 | 193 / 304 | 6,960 / 7,388 / 8,085 |
+| SIGKILL, session 15초 | 15,015 / 15,141 | 1,256 / 1,833 | 280 / 458 | 16,720 / 17,283 / 20,233 |
+
+정상 종료는 `LeaveGroup`과 `close()` 경로로 즉시 감지됐다. SIGKILL과 네트워크 단절은 Broker가 Session Timeout을 기다렸고, 6초에서 15초로 늘리자 감지 p50도 약 6초에서 15초로 증가했다.
+
+#### `max.poll.interval.ms`
+
+처리 지연은 두 조건 모두 10초다.
+
+| `max.poll.interval.ms` | 리밸런싱 발생 | 미발생 | 감지 p50 / p95 | 전체 p50 / p95 / 최댓값 |
+|---:|---:|---:|---:|---:|
+| 5초 | 20 | 0 | 4,927 / 5,204 | 5,440 / 7,129 / 7,264 |
+| 15초 | 0 | 20 | - | - |
+
+5초 조건은 다음 `poll()`을 기다리는 한계를 넘겨 20회 모두 그룹에서 제거됐다. 15초 조건은 처리 10초가 제한 안에 들어와 20회 모두 리밸런싱이 발생하지 않았다.
+
+### 해석 및 궁금증
+
+- 장애 복구 시간은 SIGKILL 자체보다 Broker가 장애를 확정할 때까지 기다리는 Session Timeout의 영향을 크게 받았다. 정상 종료가 가능한 배포와 갑작스러운 장애를 같은 기준으로 보면 안 된다.
+- 파티션 할당 전략의 차이는 최종 할당보다 리밸런싱 중 영향 범위에서 드러났다. eager 전략은 기존 할당 6개를 모두 반납했고, 협력적 전략은 이동할 파티션만 반납했다.
+- 적게 옮긴다고 항상 더 빨리 끝나는 것은 아니었다. CooperativeSticky와 Consumer Protocol은 기존 처리를 더 많이 유지했지만 여러 단계로 조정하기 때문에 완료 시간은 eager 전략보다 길었다.
+- 파티션이 3개, 6개, 12개로 늘 때 이동량은 1개, 3개, 6개로 증가했지만 시간은 거의 같았다. 파티션 수가 훨씬 많은 환경에서도 같은 결과가 나온다고 단정할 수는 없다.
+- 콜백의 1초 지연은 다른 대기 시간과 겹쳐 전체 시간에 그대로 더해지지 않았다. Coordinator 네트워크 지연은 여러 차례의 통신에 반복해서 반영됐다.
+- p95는 일부 조건에서 p50보다 크게 벌어졌다. 용량 계획과 장애 대응 목표는 가장 빠른 한 번이나 평균값보다 p95와 최댓값을 함께 봐야 한다.
+
 ## Troubleshooting
 
 ### `createTopics()`를 호출해도 중복 생성이 모두 성공한 것처럼 보임
@@ -2326,4 +2464,27 @@ Share Group 실험에서는 다음 항목을 직접 확인한다.
 - 원인: Consumer Protocol은 Background Heartbeat와 Member Epoch로 그룹 상태를 갱신한다. c1이 이전 Epoch로 `commitSync()`를 호출하자 Kafka가 `CommitFailedException: OffsetCommit failed with stale member epoch`를 반환했고, 처리되지 않은 예외가 프로세스를 종료시켰다. Kafka 3.9도 일반 `commitSync()`의 Stale Member Epoch를 자동 재시도하지 않도록 구현돼 있다([KAFKA-16033](https://github.com/apache/kafka/commit/77ba06fa620ad9cc42af92f42354661308676135)).
 - 해결: `CommitFailedException`을 잡아 `offset_commit_failed`, 파티션과 Offset을 남긴 뒤 다음 `poll()`에서 최신 그룹 상태를 반영했다. 같은 Epoch에서 즉시 재시도하거나 실패한 Commit을 성공으로 기록하지 않았다.
 - 확인: 같은 조건에서 `stale member epoch`가 다시 발생해도 c1은 종료되지 않았다. 그룹은 `Stable`, `memberCount=2`, `assignor=range`로 복구됐고 c1은 0~2, c2는 3~5를 처리했다.
-- 재발 방지: 모든 Protocol에서 `CommitFailedException`을 정상적인 실패 경로로 처리하고 중복 처리에 대비해 비즈니스 로직을 멱등하게 만든다. `2>&1 | tee`로 표준 오류를 보존하고 Commit 실패 횟수를 모니터링한다.
+- 재발 방지: 모든 Protocol에서 `CommitFailedException`과 `RebalanceInProgressException`을 정상적인 실패 경로로 처리하고 중복 처리에 대비해 비즈니스 로직을 멱등하게 만든다. `2>&1 | tee`로 표준 오류를 보존하고 Commit 실패 횟수를 모니터링한다.
+
+### Experiment 11 반복 측정에서 잘못된 성공과 실패를 판정함
+
+- 증상: 첫 Cooperative 반복 측정에서는 c2가 6개 파티션을 모두 받았는데도 trial이 성공으로 기록됐다. 판정을 강화한 뒤에는 3파티션 조건 20회가 반대로 모두 실패했다.
+- 원인 1: Classic Cooperative Rebalance 중 c1의 `commitSync()`가 `RebalanceInProgressException`을 던졌지만 코드는 `CommitFailedException`만 처리했다. c1이 종료되고 c2가 전체 파티션을 가져갔는데, 하네스는 c2의 처리 시작만 확인해 성공으로 판단했다.
+- 원인 2: 파티션이 있는 할당을 찾는 정규식이 `partitions=.+order-events-`였다. c2가 파티션 하나만 받으면 `order-events`가 한 번만 나오므로 매칭되지 않았고, 여러 파티션을 받은 경우에만 우연히 통과했다.
+- 해결: `RebalanceInProgressException`을 `offset_commit_failed`로 기록하고 다음 `poll()`로 진행했다. 성공 조건에는 기존 Consumer PID 생존과 `Stable memberCount=<목표 수>`를 추가했으며, 할당 패턴은 `partitions=.*order-events-`로 수정했다.
+- 확인: 수정 후 6개 파티션의 최종 할당은 c1 3개, c2 3개였다. 이동, revoke, 유지도 각각 3개로 집계됐다. 파티션이 3개, 6개, 12개인 조건의 이동량은 각각 1개, 3개, 6개였다.
+- 측정 데이터 처리: 잘못 판정된 원본과 절전으로 실행이 끊긴 trial은 `.local-harness`에 보존하되 최종 집계에서 제외했다. 유효 조건마다 정상 완료된 20개만 선택했고, 집계 CSV의 `source_run`으로 출처를 남겼다.
+- 재발 방지: 성공 여부를 한 프로세스의 출력만으로 판단하지 않는다. 기대 멤버 수, 최종 그룹 상태, 기존 프로세스 생존과 최종 파티션 분포를 함께 검증하고 장시간 matrix는 조건별로 나눠 실행한다.
+
+## Key Takeaways
+
+- 같은 Consumer Group에서는 하나의 파티션을 한 컨슈머만 처리한다. 컨슈머를 늘리면 파티션을 나눠 맡지만, 컨슈머 수가 파티션 수를 넘으면 일부 컨슈머는 할당 없이 대기한다.
+- 컨슈머가 참가하거나 이탈하면 파티션을 다시 나누기 위한 리밸런싱이 발생한다. 최종 할당이 같더라도 Assignor에 따라 기존 컨슈머가 반납하는 파티션 범위는 달라진다.
+- Heartbeat와 `poll()`은 서로 다른 상태를 확인한다. 네트워크 또는 프로세스 장애는 Heartbeat에 의한 Session Timeout, 긴 레코드 처리는 `max.poll.interval.ms`가 주로 결정한다.
+- 정상 종료는 Broker에 이탈을 알리므로 Session Timeout을 기다리지 않는다. SIGKILL이나 네트워크 단절은 Broker가 세션 만료를 확인할 때까지 복구가 늦어진다.
+- Static Membership은 Session Timeout 안에 같은 Instance ID로 복귀하면 기존 할당을 유지한다. 그동안 리밸런싱은 피할 수 있지만 멈춘 컨슈머의 파티션도 처리되지 않는다. 같은 Instance ID를 동시에 사용하면 기존 멤버가 fencing된다.
+- Cooperative 방식은 이동할 파티션만 반납해 기존 처리 범위를 유지한다. 다만 여러 단계로 소유권을 넘기기 때문에 eager 방식보다 항상 빨리 끝나는 것은 아니다.
+- Graceful Shutdown은 새 작업을 받지 않고 처리 중인 레코드와 Offset Commit을 마칠 시간을 확보한다. 처리 완료 후 Commit 전에 종료되면 같은 레코드가 다시 전달될 수 있으므로 비즈니스 로직은 중복 처리에 대비해야 한다.
+- Classic Protocol은 Consumer Group Leader가 할당을 계산하고, Consumer Protocol은 Broker가 목표 할당을 관리한다. Consumer Protocol의 목적은 단순한 속도 향상이 아니라 리밸런싱의 영향 범위를 줄이고 할당 책임을 Broker로 옮기는 데 있다.
+- 파티션 이동 중에는 Offset Commit이 실패할 수 있다. 실패를 성공으로 처리하거나 즉시 반복하지 말고 다음 `poll()`에서 최신 그룹 상태를 반영해야 한다.
+- 리밸런싱은 한 번의 실행 시간만으로 평가하기 어렵다. 장애 감지, 파티션 할당, 처리 재개를 나누어 측정하고 p50, p95, 최댓값과 파티션 이동량을 함께 확인해야 한다.

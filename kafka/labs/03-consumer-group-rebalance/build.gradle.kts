@@ -49,3 +49,12 @@ tasks.register<JavaExec>("runAdmin") {
     classpath = sourceSets["main"].runtimeClasspath
     mainClass.set("lab.kafka.KafkaAdminKt")
 }
+
+tasks.register("printRuntimeClasspath") {
+    group = "application"
+    description = "Print the runtime classpath for local experiment automation"
+
+    doLast {
+        println(sourceSets["main"].runtimeClasspath.asPath)
+    }
+}

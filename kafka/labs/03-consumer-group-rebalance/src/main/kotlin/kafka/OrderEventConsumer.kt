@@ -9,6 +9,7 @@ import org.apache.kafka.clients.consumer.OffsetAndMetadata
 import org.apache.kafka.clients.consumer.RangeAssignor
 import org.apache.kafka.clients.consumer.RoundRobinAssignor
 import org.apache.kafka.clients.consumer.StickyAssignor
+import org.apache.kafka.common.errors.RebalanceInProgressException
 import org.apache.kafka.common.TopicPartition
 import java.time.Duration
 import java.time.Instant
@@ -16,7 +17,13 @@ import java.util.Properties
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val COMMIT_DELAY_ENV = "LAB_COMMIT_DELAY_MS"
+private const val AUTO_OFFSET_RESET_ENV = "LAB_AUTO_OFFSET_RESET"
 private const val GROUP_PROTOCOL_ENV = "LAB_GROUP_PROTOCOL"
+private const val HEARTBEAT_INTERVAL_ENV = "LAB_HEARTBEAT_INTERVAL_MS"
+private const val MAX_POLL_INTERVAL_ENV = "LAB_MAX_POLL_INTERVAL_MS"
+private const val REVOKE_CALLBACK_DELAY_ENV = "LAB_REVOKE_CALLBACK_DELAY_MS"
+private const val SESSION_TIMEOUT_ENV = "LAB_SESSION_TIMEOUT_MS"
+private const val TOPIC_NAME_ENV = "LAB_TOPIC_NAME"
 
 fun main(args: Array<String>) {
     require(args.size in 1..6) {
@@ -31,6 +38,29 @@ fun main(args: Array<String>) {
     val groupId = args.getOrNull(3) ?: config.consumer.groupId
     val assignor = args.getOrNull(4)
     val groupInstanceId = args.getOrNull(5)
+    val topicName = System.getenv(TOPIC_NAME_ENV)
+        ?.takeIf { it.isNotBlank() }
+        ?: config.topic.name
+    val autoOffsetReset = System.getenv(AUTO_OFFSET_RESET_ENV)
+        ?.also { input ->
+            require(input in setOf("earliest", "latest", "none")) {
+                "$AUTO_OFFSET_RESET_ENV must be earliest, latest or none: $input"
+            }
+        }
+        ?: config.consumer.autoOffsetReset
+    val heartbeatIntervalMs = environmentInt(
+        HEARTBEAT_INTERVAL_ENV,
+        config.consumer.heartbeatIntervalMs
+    )
+    val sessionTimeoutMs = environmentInt(
+        SESSION_TIMEOUT_ENV,
+        config.consumer.sessionTimeoutMs
+    )
+    val maxPollIntervalMs = environmentInt(
+        MAX_POLL_INTERVAL_ENV,
+        config.consumer.maxPollIntervalMs
+    )
+    val revokeCallbackDelayMs = environmentLong(REVOKE_CALLBACK_DELAY_ENV, 0L)
     val commitDelayMs = System.getenv(COMMIT_DELAY_ENV)?.let { input ->
         requireNotNull(input.toLongOrNull()) {
             "$COMMIT_DELAY_ENV must be an integer: $input"
@@ -56,20 +86,24 @@ fun main(args: Array<String>) {
         "$COMMIT_DELAY_ENV must be zero or greater."
     }
 
+    require(revokeCallbackDelayMs >= 0) {
+        "$REVOKE_CALLBACK_DELAY_ENV must be zero or greater."
+    }
+
     require(groupProtocol in setOf("classic", "consumer")) {
         "$GROUP_PROTOCOL_ENV must be classic or consumer: $groupProtocol"
     }
 
     val heartbeatDescription =
         if (groupProtocol == "classic") {
-            config.consumer.heartbeatIntervalMs.toString()
+            heartbeatIntervalMs.toString()
         } else {
             "broker-controlled"
         }
 
     val sessionTimeoutDescription =
         if (groupProtocol == "classic") {
-            config.consumer.sessionTimeoutMs.toString()
+            sessionTimeoutMs.toString()
         } else {
             "broker-controlled"
         }
@@ -80,16 +114,16 @@ fun main(args: Array<String>) {
         put("group.id", groupId)
         put("key.deserializer", config.consumer.keyDeserializer)
         put("value.deserializer", config.consumer.valueDeserializer)
-        put("auto.offset.reset", config.consumer.autoOffsetReset)
+        put("auto.offset.reset", autoOffsetReset)
         put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, config.consumer.maxPollRecords)
-        put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, config.consumer.maxPollIntervalMs)
+        put(ConsumerConfig.MAX_POLL_INTERVAL_MS_CONFIG, maxPollIntervalMs)
         put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false)
         put(ConsumerConfig.GROUP_PROTOCOL_CONFIG, groupProtocol)
 
         when (groupProtocol) {
             "classic" -> {
-                put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, config.consumer.heartbeatIntervalMs)
-                put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, config.consumer.sessionTimeoutMs)
+                put(ConsumerConfig.HEARTBEAT_INTERVAL_MS_CONFIG, heartbeatIntervalMs)
+                put(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, sessionTimeoutMs)
                 resolveAssignmentStrategy(assignor)?.let {
                     put(ConsumerConfig.PARTITION_ASSIGNMENT_STRATEGY_CONFIG, it)
                 }
@@ -132,15 +166,18 @@ fun main(args: Array<String>) {
             "heartbeatIntervalMs=$heartbeatDescription " +
             "sessionTimeoutMs=$sessionTimeoutDescription " +
             "maxPollRecords=${config.consumer.maxPollRecords} " +
-            "maxPollIntervalMs=${config.consumer.maxPollIntervalMs} " +
+            "maxPollIntervalMs=$maxPollIntervalMs " +
             "processingDelayMs=$processingDelayMs " +
-            "commitDelayMs=$commitDelayMs"
+            "commitDelayMs=$commitDelayMs " +
+            "revokeCallbackDelayMs=$revokeCallbackDelayMs " +
+            "topic=$topicName " +
+            "autoOffsetReset=$autoOffsetReset"
     )
 
     try {
         consumer.subscribe(
-            listOf(config.topic.name),
-            RebalanceLoggingListener(consumerId)
+            listOf(topicName),
+            RebalanceLoggingListener(consumerId, revokeCallbackDelayMs)
         )
 
         while (!shutdownRequested.get()) {
@@ -208,6 +245,13 @@ fun main(args: Array<String>) {
                         "$recordDetail nextOffset=${record.offset() + 1} " +
                             "exception=${exception.javaClass.simpleName} reason=${exception.message}"
                     )
+                } catch (exception: RebalanceInProgressException) {
+                    logLifecycle(
+                        consumerId,
+                        "offset_commit_failed",
+                        "$recordDetail nextOffset=${record.offset() + 1} " +
+                            "exception=${exception.javaClass.simpleName} reason=${exception.message}"
+                    )
                 }
             }
         }
@@ -217,6 +261,22 @@ fun main(args: Array<String>) {
         logLifecycle(consumerId, "consumer_close_completed")
     }
 }
+
+private fun environmentInt(name: String, defaultValue: Int): Int {
+    val input = System.getenv(name) ?: return defaultValue
+    val value = input.toIntOrNull()
+    requireNotNull(value) { "$name must be an integer: $input" }
+    require(value > 0) { "$name must be greater than zero: $value" }
+    return value
+}
+
+private fun environmentLong(name: String, defaultValue: Long): Long {
+    val input = System.getenv(name) ?: return defaultValue
+    val value = input.toLongOrNull()
+    requireNotNull(value) { "$name must be an integer: $input" }
+    return value
+}
+
 private fun logLifecycle(consumerId: String, event: String, detail: String? = null) {
     println(
         buildString {
