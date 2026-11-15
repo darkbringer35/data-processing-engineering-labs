@@ -123,12 +123,12 @@ docker exec lab03-kafka \
 - 6개의 Partition을 가진 Topic을 하나의 Consumer가 구독했을 때 전체 Partition이 해당 Consumer에 할당되는지 확인한다.
 - Consumer가 실제로 처리한 Partition과 Kafka CLI의 Assignment가 일치하는지 확인한다.
 - Partition마다 Offset이 독립적으로 증가하는지 확인한다.
-- Topic 생성·조회와 Consumer Group 조회를 Producer/Consumer가 아닌 별도 AdminClient 진입점에서 수행한다.
+- Topic 생성과 조회, Consumer Group 조회를 Producer/Consumer가 아닌 별도 AdminClient 진입점에서 수행한다.
 - AdminClient와 Kafka CLI가 같은 Topic 및 Assignment 상태를 보여주는지 교차 검증한다.
 
 ### 명령어
 
-Kafka를 시작하고 AdminClient로 Topic을 생성·조회했다.
+Kafka를 시작하고 AdminClient로 Topic을 생성하고 조회했다.
 
 ```bash
 docker compose up -d
@@ -224,7 +224,7 @@ Kafka CLI에서도 동일한 Member 한 개와 Partition 6개의 Assignment `(0,
 
 - 같은 컨슈머 그룹의 컨슈머를 1개에서 2개, 3개로 늘릴 때 파티션이 어떻게 재할당되는지 확인한다.
 - 컨슈머 증설 전후에 모든 컨슈머 로그에서 레코드 출력이 끊긴 간격을 관찰하고, 이 값이 리밸런싱 자체의 소요 시간과 다른 이유를 확인한다.
-- 각 컨슈머를 구분하고 할당·반납된 파티션을 확인할 수 있도록 기본 컨슈머를 확장한다.
+- 각 컨슈머를 구분하고 할당하거나 반납한 파티션을 확인할 수 있도록 기본 컨슈머를 확장한다.
 - 컨슈머를 늘리는 동안에도 레코드가 계속 들어오도록 프로듀서 실행 방식을 확장한다.
 
 ### 명령어
@@ -435,13 +435,13 @@ AdminClient 조회에서 컨슈머 그룹은 `Stable`, 파티션 할당 전략�
 ### 목적
 
 - 같은 조건에서 c2를 SIGTERM으로 정상 종료한 경우와 `kill -9`로 강제 종료한 경우를 각각 실행한다.
-- 종료 대상인 c2에서 종료 요청, 파티션 반납과 `consumer.close()` 시작·완료를 구분해 기록한다.
-- 남은 c1의 파티션 반납·할당 콜백 시각을 비교해 c2 종료부터 재할당까지 걸린 시간을 확인한다.
+- 종료 대상인 c2에서 종료 요청, 파티션 반납과 `consumer.close()` 시작 및 완료를 구분해 기록한다.
+- 남은 c1의 파티션 반납과 할당 콜백 시각을 비교해 c2 종료부터 재할당까지 걸린 시간을 확인한다.
 - 종료 전후의 컨슈머 그룹 멤버 수와 파티션 할당을 AdminClient로 확인한다.
 
 ### 명령어
 
-먼저 컨슈머가 시작될 때 PID를 출력하고, SIGTERM을 받으면 `poll()`을 중단한 뒤 컨슈머 실행 스레드에서 `consumer.close()`를 호출하도록 구현한다. c2에서는 종료 요청, 파티션 반납과 `close()` 시작·완료 시각을, c1에서는 파티션 반납·할당 시각을 로그로 남긴다.
+먼저 컨슈머가 시작될 때 PID를 출력하고, SIGTERM을 받으면 `poll()`을 중단한 뒤 컨슈머 실행 스레드에서 `consumer.close()`를 호출하도록 구현한다. c2에서는 종료 요청, 파티션 반납과 `close()` 시작 및 완료 시각을, c1에서는 파티션 반납과 할당 시각을 로그로 남긴다.
 
 첫 번째 실행에서는 Kafka와 6개 파티션 토픽을 준비한다.
 
@@ -522,7 +522,7 @@ SIGKILL 실행에서는 외부 터미널에서 UTC 시각 `2026-10-10T11:37:12.4
 
 ![UTC 시각을 기록한 SIGKILL 명령](images/sigkill-command-with-utc-timestamp.png)
 
-c2에서는 마지막 레코드 처리 로그 직후 프로세스가 exit code 137로 종료되었다. SIGTERM 실행에서 확인한 종료 요청, 파티션 반납과 Close 시작·완료 로그는 남지 않았다.
+c2에서는 마지막 레코드 처리 로그 직후 프로세스가 exit code 137로 종료되었다. SIGTERM 실행에서 확인한 종료 요청, 파티션 반납과 Close 시작 및 완료 로그는 남지 않았다.
 
 ![SIGKILL 이후 c2의 강제 종료](images/consumer-c2-abrupt-termination-after-sigkill.png)
 
@@ -1294,7 +1294,7 @@ Stable 상태의 최종 할당은 Sticky와 같았다. 차이는 할당 결과�
 | 관찰값 | 나타내는 비용 | 값이 클 때 발생할 수 있는 일 |
 |---|---|---|
 | 반납 수 | 리밸런싱 중 처리를 멈추는 범위 | 일시적인 처리량 감소와 Consumer Lag 증가 |
-| 이동 수 | 리밸런싱 후 소유자가 실제로 바뀌는 범위 | 파티션별 상태 저장·전달, 캐시 재구축, Offset과 외부 리소스 초기화 증가 |
+| 이동 수 | 리밸런싱 후 소유자가 실제로 바뀌는 범위 | 파티션별 상태 저장과 전달, 캐시 재구축, Offset과 외부 리소스 초기화 증가 |
 
 예를 들어 Sticky의 2→3 단계에서는 기존 컨슈머가 6개를 모두 반납했지만 실제로 새 컨슈머에게 이동한 파티션은 2와 5뿐이었다. 즉 Eager Rebalance로 인한 전체 중단 범위는 줄이지 못했지만, 새 소유자에게 작업 상태를 인계하고 초기화해야 하는 범위는 최소화했다.
 
@@ -1370,7 +1370,7 @@ c3: assigned [2, 5]
 | 레코드 100 처리 완료 → 외부 반영 완료 → Commit 전 이동 | 마지막 Commit 위치인 100 | 레코드 100 중복 처리 가능 |
 | Offset 101 Commit → 레코드 100 외부 반영 실패 → 이동 | 101 | 애플리케이션 관점의 유실 가능 |
 
-따라서 최소 이동은 중복·유실을 보장하는 기능이 아니라, 이런 인계 경계에 놓이는 파티션 수와 상태 이전 비용을 줄이는 기능이다. 중복과 유실은 Offset Commit과 실제 처리 결과를 어떤 순서와 원자성으로 관리하는지에 달려 있다.
+따라서 최소 이동은 중복이나 유실을 막아 주는 기능이 아니라, 이런 인계 경계에 놓이는 파티션 수와 상태 이전 비용을 줄이는 기능이다. 중복과 유실은 Offset Commit과 실제 처리 결과를 어떤 순서와 원자성으로 관리하는지에 달려 있다.
 
 `onPartitionsRevoked()`는 정상적인 소유권 이전 전에 처리 완료 Offset과 파티션 상태를 저장할 기회를 제공한다. 하지만 프로세스 강제 종료나 Session Timeout처럼 이전 소유자가 콜백을 실행하지 못하는 경우도 있으므로, 실무에서는 다음 대책을 함께 고려해야 한다.
 
@@ -1379,7 +1379,7 @@ c3: assigned [2, 5]
 - Kafka 입출력을 함께 묶을 수 있다면 Transaction과 `read_committed`를 검토한다.
 - DB 같은 외부 시스템과 함께 처리하면 고유 이벤트 ID, Unique Constraint 또는 처리 이력으로 중복을 방어한다.
 
-Experiment 7 실행 당시 `RebalanceLoggingListener`는 콜백을 출력할 뿐 Offset을 직접 Commit하거나 파티션 상태를 저장하지 않았다. 컨슈머도 `enable.auto.commit`을 명시하지 않아 Kafka Client 기본값인 Auto Commit을 사용했다. 따라서 해당 캡처로 확인한 것은 반납 및 할당 범위이며, 중복·유실이나 처리 결과의 원자성은 검증하지 않았다.
+Experiment 7 실행 당시 `RebalanceLoggingListener`는 콜백을 출력할 뿐 Offset을 직접 Commit하거나 파티션 상태를 저장하지 않았다. 컨슈머도 `enable.auto.commit`을 명시하지 않아 Kafka Client 기본값인 Auto Commit을 사용했다. 따라서 해당 캡처로 확인한 것은 반납 및 할당 범위이며, 중복이나 유실, 처리 결과의 원자성은 검증하지 않았다.
 
 #### CooperativeSticky의 빈 Assigned 콜백
 
@@ -1667,7 +1667,7 @@ Static 빠른 재시작에서 파티션의 소유자는 `instance-c2`로 유지�
 |---|---|
 | 기존 멤버 | `FencedInstanceIdException` 발생 후 종료 |
 | 새 멤버 | `instance-c2`로 파티션 3, 4, 5 할당 |
-| c1 | 추가 파티션 반납·할당 없음 |
+| c1 | 추가 파티션 반납이나 할당 없음 |
 
 ### 해석 및 궁금증
 
@@ -1777,7 +1777,7 @@ sleep 16
   2>&1 | tee /tmp/lab03-ex9-timeout-restarted.log
 ```
 
-각 조건의 이벤트 순서와 같은 파티션·Offset의 재처리 여부를 비교한다.
+각 조건의 이벤트 순서와 같은 파티션 및 Offset의 재처리 여부를 비교한다.
 
 ```bash
 grep -h -E 'event=(processing_started|processing_completed|offset_commit_started|offset_commit_completed|shutdown_requested|record_rejected_after_shutdown|consumer_close_started|consumer_close_completed)' \
@@ -1832,7 +1832,7 @@ partition 2: 20 / 20    partition 5:  9 /  9
 
 ![처리 중 SIGTERM 이후 레코드 처리와 Offset Commit 완료](images/ex9-inflight-record-drained-before-close.png)
 
-같은 Group으로 재시작하자 파티션 4는 Offset 3이 아니라 Offset 4부터 처리했다. 첫 실행 13개와 재시작 후 87개를 합친 100개의 파티션·Offset은 모두 고유했다.
+같은 Group으로 재시작하자 파티션 4는 Offset 3이 아니라 Offset 4부터 처리했다. 첫 실행 13개와 재시작 후 87개를 합친 100개의 파티션 및 Offset은 모두 고유했다.
 
 ![Commit된 다음 Offset부터 처리한 재시작 Consumer](images/ex9-restart-from-committed-offset.png)
 
@@ -1866,7 +1866,7 @@ offset_commit_completed nextOffset=1
 | 처리 중 | 0, in-flight 1개 완료 | 약 0.310초 | 대상 파티션 4의 `nextOffset=4` | 0 | 0 |
 | Drain 제한 시간 초과 | 0, 처리 완료 1개 미Commit | 3초 후 SIGKILL, 미완료 | 첫 실행 없음, 재시작 후 `nextOffset=1` | 1 | 0 |
 
-처리 중 종료는 첫 실행 13개와 재시작 87개를 합쳐 100개의 고유한 파티션·Offset을 처리했다. Drain 제한 시간 초과는 첫 실행 1개와 재시작 100개로 총 101회 처리됐으며, 고유한 파티션·Offset은 100개였다. 중복은 `order-events-5-0` 한 건이었다.
+처리 중 종료는 첫 실행 13개와 재시작 87개를 합쳐 100개의 고유한 파티션 및 Offset을 처리했다. Drain 제한 시간 초과는 첫 실행 1개와 재시작 100개로 총 101회 처리됐으며, 고유한 파티션 및 Offset은 100개였다. 중복은 `order-events-5-0` 한 건이었다.
 
 ### 해석 및 궁금증
 
@@ -1916,7 +1916,7 @@ Commit 성공 → 처리 완료 전 종료 → 재처리되지 않아 유실 가
 ### 목적
 
 - Kafka 3.9에서 Classic과 Consumer Group Protocol을 같은 토픽, 파티션 수와 Range Assignor로 실행한다.
-- c2 참가와 강제 종료 때 실제로 소유자가 바뀐 파티션 수와 c1의 반납·할당 콜백 범위를 구분한다.
+- c2 참가와 강제 종료 때 실제로 소유자가 바뀐 파티션 수와 c1의 반납 및 할당 콜백 범위를 구분한다.
 - 파티션 할당, Heartbeat와 Session Timeout 설정의 책임이 Client와 Broker 중 어디에 있는지 확인한다.
 
 ### 명령어
@@ -2128,7 +2128,7 @@ Classic과 Consumer는 모두 파티션 하나를 그룹 멤버 하나가 소유
 | 상태 식별 | Group Generation과 Member ID | Group Epoch, Member Epoch와 Target Assignment |
 | 할당 전환 | Assignor가 지원하는 Eager 또는 Cooperative 방식 | 현재 할당과 목표 할당의 차이를 점진적으로 반영 |
 | Assignor 설정 | `partition.assignment.strategy`에 Client Class 지정 | `group.remote.assignor`에 Broker Assignor 이름 지정 |
-| Heartbeat·Session 설정 | Client별 설정 | Broker의 `group.consumer.*` 설정 |
+| Heartbeat와 Session 설정 | Client별 설정 | Broker의 `group.consumer.*` 설정 |
 | 이번 Range 결과 | c1이 6개를 반납한 뒤 3개 재할당 | c1이 3개만 반납하고 나머지 3개 유지 |
 | Kafka 3.9 지원 수준 | 기존 운영 Protocol | Early Access |
 
@@ -2150,7 +2150,7 @@ Consumer
 멤버 변경
 → Broker가 Target Assignment 계산
 → 각 멤버가 ConsumerGroupHeartbeat로 목표 확인
-→ 이동할 파티션만 반납·획득
+→ 이동할 파티션만 반납하고 획득
 → 모든 멤버가 각자의 목표 할당으로 수렴
 ```
 
