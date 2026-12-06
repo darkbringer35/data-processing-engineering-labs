@@ -12,7 +12,9 @@ data class KafkaConfig(
 )
 
 data class TopicConfig(
-    val name: String
+    val name: String,
+    val partitions: Int,
+    val replicationFactor: Short
 )
 
 data class ProducerConfig(

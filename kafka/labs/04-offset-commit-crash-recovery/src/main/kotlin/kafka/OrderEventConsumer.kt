@@ -3,6 +3,8 @@ package lab.kafka
 import lab.kafka.config.KafkaConfigLoader
 import org.apache.kafka.clients.consumer.ConsumerConfig
 import org.apache.kafka.clients.consumer.KafkaConsumer
+import org.apache.kafka.clients.consumer.OffsetAndMetadata
+import org.apache.kafka.common.TopicPartition
 import java.time.Duration
 import java.util.Properties
 
@@ -30,6 +32,14 @@ fun main(args: Array<String>) {
         while (true) {
             val records = consumer.poll(Duration.ofSeconds(1))
             for (record in records) {
+                val partition = TopicPartition(record.topic(), record.partition())
+                val nextOffset = record.offset() + 1
+
+                consumer.commitSync(mapOf(partition to OffsetAndMetadata(nextOffset)))
+                println("commit_succeeded partition=$partition recordOffset=${record.offset()} nextOffset=$nextOffset")
+
+                Thread.sleep(5_000)
+
                 println(
                     "consumerId=$consumerId topic=${record.topic()} partition=${record.partition()} " +
                         "offset=${record.offset()} key=${record.key()} value=${record.value()}"

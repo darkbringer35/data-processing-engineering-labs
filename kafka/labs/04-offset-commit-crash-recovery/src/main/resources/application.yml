@@ -3,6 +3,8 @@ kafka:
 
   topic:
     name: order-events
+    partitions: 1
+    replication-factor: 1
 
   producer:
     key-serializer: org.apache.kafka.common.serialization.StringSerializer
